@@ -1,0 +1,125 @@
+import { createHash } from 'node:crypto'
+
+export type ConversationTurn = { role: 'user' | 'assistant'; text: string }
+
+export type MessagesRequest = {
+  model: string | null
+  system: string | null
+  stream: boolean
+  /** Every turn before the last user message. */
+  history: ConversationTurn[]
+  /** The last user message: what the agent is asked now. */
+  prompt: string
+  /** Image and document blocks of the last user message, passed to the agent as sent. */
+  attachments: Record<string, unknown>[]
+}
+
+export class InvalidRequestError extends Error {}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+const ATTACHMENT_TYPES: readonly string[] = ['image', 'document']
+
+/**
+ * Text of a Messages `content` value. With `attachments`, image and document blocks are collected
+ * there and any other block is refused, so nothing the agent is asked about is silently lost.
+ */
+function contentText(
+  content: unknown,
+  where: string,
+  attachments: Record<string, unknown>[] | null
+): string {
+  if (typeof content === 'string') {
+    return content
+  }
+  if (!Array.isArray(content)) {
+    throw new InvalidRequestError(`${where}: content must be a string or an array of blocks`)
+  }
+  const parts: string[] = []
+  for (const block of content) {
+    if (!isRecord(block) || typeof block.type !== 'string') {
+      throw new InvalidRequestError(`${where}: every content block needs a type`)
+    }
+    if (block.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text)
+    } else if (attachments && ATTACHMENT_TYPES.includes(block.type)) {
+      attachments.push(block)
+    } else if (attachments) {
+      throw new InvalidRequestError(
+        `${where}: "${block.type}" content is not supported by this gateway`
+      )
+    }
+  }
+  return parts.join('\n')
+}
+
+export function parseMessagesRequest(body: unknown): MessagesRequest {
+  if (!isRecord(body)) {
+    throw new InvalidRequestError('request body must be a JSON object')
+  }
+  if (!Array.isArray(body.messages) || body.messages.length === 0) {
+    throw new InvalidRequestError('messages: at least one message is required')
+  }
+  const messages: unknown[] = body.messages
+  const attachments: Record<string, unknown>[] = []
+  const turns: ConversationTurn[] = messages.map((message, index) => {
+    const where = `messages.${index}`
+    if (!isRecord(message) || (message.role !== 'user' && message.role !== 'assistant')) {
+      throw new InvalidRequestError(`${where}: role must be "user" or "assistant"`)
+    }
+    const last = index === messages.length - 1
+    return { role: message.role, text: contentText(message.content, where, last ? attachments : null) }
+  })
+  const final = turns.at(-1)!
+  if (final.role !== 'user') {
+    throw new InvalidRequestError('messages: the last message must be a user message')
+  }
+  if (final.text.trim() === '' && attachments.length === 0) {
+    throw new InvalidRequestError('messages: the last user message is empty')
+  }
+  const system =
+    body.system === undefined || body.system === null
+      ? null
+      : contentText(body.system, 'system', null).trim() || null
+  return {
+    model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null,
+    system,
+    stream: body.stream === true,
+    history: turns.slice(0, -1),
+    prompt: final.text,
+    attachments
+  }
+}
+
+/**
+ * Identifies a conversation by its text alone. Whitespace is dropped because clients re-send an
+ * assistant reply joined or split differently from how it was streamed to them.
+ */
+export function conversationKey(turns: readonly ConversationTurn[]): string {
+  const hash = createHash('sha256')
+  for (const turn of turns) {
+    hash.update(turn.role)
+    hash.update('\0')
+    hash.update(turn.text.replace(/\s+/g, ''))
+    hash.update('\0')
+  }
+  return hash.digest('hex')
+}
+
+/** One prompt carrying the earlier turns, for a conversation this gateway holds no session for. */
+export function promptWithHistory(history: readonly ConversationTurn[], prompt: string): string {
+  if (history.length === 0) {
+    return prompt
+  }
+  const turns = history
+    .map((turn) => `<turn role="${turn.role}">\n${turn.text}\n</turn>`)
+    .join('\n')
+  return [
+    'Earlier turns of this conversation, for context:',
+    `<conversation_history>\n${turns}\n</conversation_history>`,
+    'The latest user message, which you should respond to now:',
+    prompt
+  ].join('\n\n')
+}

@@ -1,0 +1,4 @@
+[
+  { "name": "machine-a", "url": "http://10.0.0.11:8787", "apiKey": "that node's GATEWAY_API_KEY" },
+  { "name": "machine-b", "url": "http://10.0.0.12:8787", "apiKey": "that node's GATEWAY_API_KEY" }
+]
