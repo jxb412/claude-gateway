@@ -62,7 +62,8 @@ function agentOptions(config: GatewayConfig, input: AgentRunInput): Options {
       ...(input.system ? { append: input.system } : {})
     },
     ...(model ? { model } : {}),
-    ...(input.resume ? { resume: input.resume } : {})
+    // Keep the saved parent turn intact when two conversations branch from it.
+    ...(input.resume ? { resume: input.resume, forkSession: config.clientKeys.size > 0 } : {})
   }
 }
 

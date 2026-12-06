@@ -12,14 +12,16 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import {
   answerFailure,
   HttpError,
+  presentedKey,
   presentsKey,
   readJsonObject,
   readMessagesRequest,
   sendJson
 } from './anthropic-http.ts'
 import type { ClaudeQuota, QuotaWindow } from './claude-quota.ts'
+import { clientKeyDigest, clientOwner } from './client-access.ts'
 import { ConversationIndex, flushOnExit } from './conversation-index.ts'
-import { conversationKey, type MessagesRequest } from './messages-request.ts'
+import { answeredKey, historyKey, type MessagesRequest } from './messages-request.ts'
 import {
   loadRouterConfig,
   MIN_KEY_LENGTH,
@@ -72,12 +74,19 @@ type NodeState = RouterNode & {
   quota: ClaudeQuota | null
 }
 
+type MessageClient = { id: string; key: string }
+
 function load(node: NodeState): number {
   return Math.max(node.running, node.inflight) / Math.max(node.maxConcurrency, 1)
 }
 
 /** Opens the node's response. `fetch` is avoided: it gives up on a slow non-streaming answer. */
-function forward(node: NodeState, body: Buffer, signal: AbortSignal): Promise<IncomingMessage> {
+function forward(
+  node: NodeState,
+  body: Buffer,
+  signal: AbortSignal,
+  client: MessageClient | undefined
+): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
     const url = new URL('/v1/messages', node.url)
     const send = url.protocol === 'https:' ? httpsRequest : httpRequest
@@ -89,7 +98,11 @@ function forward(node: NodeState, body: Buffer, signal: AbortSignal): Promise<In
         headers: {
           'content-type': 'application/json',
           'content-length': body.length,
-          'x-api-key': node.apiKey
+          'x-api-key': client?.key ?? node.apiKey,
+          ...(client ? {
+            'x-gateway-require-client': '1',
+            'x-gateway-expected-client': client.id
+          } : {})
         }
       },
       resolve
@@ -129,6 +142,7 @@ class RelayedAnswer {
 }
 
 function startRouter(config: RouterConfig): void {
+  const namedClients = config.clientKeys.size > 0
   const pins = new ConversationIndex({ file: join(config.stateDir, 'pins.json') })
   flushOnExit(pins)
   const startedAt = Date.now()
@@ -148,6 +162,7 @@ function startRouter(config: RouterConfig): void {
   async function readQuota(node: NodeState): Promise<void> {
     try {
       const reply = await fetch(new URL('/quota', node.url), {
+        redirect: 'error',
         headers: { 'x-api-key': node.apiKey },
         signal: AbortSignal.timeout(QUOTA_TIMEOUT_MS)
       })
@@ -160,11 +175,20 @@ function startRouter(config: RouterConfig): void {
   async function probe(node: NodeState): Promise<void> {
     try {
       const reply = await fetch(new URL('/healthz', node.url), {
+        headers: namedClients ? { 'x-api-key': node.apiKey } : undefined,
+        redirect: 'error',
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
       })
-      const status = (await reply.json()) as { running?: unknown; max_concurrency?: unknown }
+      const status = (await reply.json()) as {
+        running?: unknown
+        max_concurrency?: unknown
+        client_isolation?: unknown
+      }
       if (!reply.ok) {
         throw new Error(`status ${reply.status}`)
+      }
+      if (namedClients && status.client_isolation !== true) {
+        throw new Error('node did not confirm client isolation')
       }
       if (!node.healthy) {
         console.log(`node ${node.name} is up`)
@@ -227,7 +251,8 @@ function startRouter(config: RouterConfig): void {
     node: NodeState,
     upstream: IncomingMessage,
     res: ServerResponse,
-    request: MessagesRequest
+    request: MessagesRequest,
+    owner: string
   ): Promise<{ status: number; complete: boolean }> {
     const status = upstream.statusCode ?? 502
     const contentType = upstream.headers['content-type'] ?? 'application/json'
@@ -259,19 +284,17 @@ function startRouter(config: RouterConfig): void {
     }
     if (status === 200 && answer.complete) {
       // The node keys its session the same way, so the follow-up finds both this pin and that session.
-      pins.set(
-        conversationKey([
-          ...request.history,
-          { role: 'user', text: request.prompt },
-          { role: 'assistant', text: answer.text }
-        ]),
-        node.name
-      )
+      pins.set(answeredKey(request, owner, answer.text), node.name)
     }
     return { status, complete: status === 200 && answer.complete }
   }
 
-  async function handleMessages(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handleMessages(
+    req: IncomingMessage,
+    res: ServerResponse,
+    client?: MessageClient
+  ): Promise<void> {
+    const owner = client ? `client:${client.id}` : 'single'
     const { request, body } = await readMessagesRequest(req)
     const abort = new AbortController()
     res.on('close', () => {
@@ -280,8 +303,8 @@ function startRouter(config: RouterConfig): void {
       }
     })
 
-    const pinnedName =
-      request.history.length > 0 ? pins.get(conversationKey(request.history)) : undefined
+    const previous = historyKey(request, owner)
+    const pinnedName = previous ? pins.get(previous) : undefined
     const pinnedNode =
       nodes.find(
         (node) => node.name === pinnedName && node.healthy && !outOfQuota(node, request.model)
@@ -309,6 +332,10 @@ function startRouter(config: RouterConfig): void {
 
     try {
       while (!abort.signal.aborted) {
+        if (pinned && (!nodes.includes(pinned) || !pinned.healthy || outOfQuota(pinned, request.model))) {
+          pinned = null
+          entry.kind = 'moved'
+        }
         const node = pinned ?? leastBusy(excluded, request.model)
         if (!node) {
           entry.node = null
@@ -330,7 +357,7 @@ function startRouter(config: RouterConfig): void {
         try {
           let upstream: IncomingMessage
           try {
-            upstream = await forward(node, body, abort.signal)
+            upstream = await forward(node, body, abort.signal, client)
           } catch {
             if (!abort.signal.aborted) {
               console.log(`node ${node.name} did not answer; trying another`)
@@ -357,7 +384,7 @@ function startRouter(config: RouterConfig): void {
             }
           }
           entry.status = upstream.statusCode ?? 502
-          entry.complete = (await relay(node, upstream, res, request)).complete
+          entry.complete = (await relay(node, upstream, res, request, owner)).complete
           return
         } finally {
           node.inflight -= 1
@@ -404,7 +431,11 @@ function startRouter(config: RouterConfig): void {
     }
     let next: RouterNode
     try {
-      next = parseNode({ name, url: input.url, apiKey: key ?? existing?.apiKey ?? '' }, 'node')
+      next = parseNode(
+        { name, url: input.url, apiKey: key ?? existing?.apiKey ?? '' },
+        'node',
+        config.clientKeys
+      )
     } catch (error) {
       throw invalid(error instanceof Error ? error.message : String(error))
     }
@@ -412,18 +443,18 @@ function startRouter(config: RouterConfig): void {
     if (existing && key === undefined && next.url.origin !== existing.url.origin) {
       throw invalid('a node moved to another address needs its "apiKey" entered again')
     }
-    const node = existing ?? tracked(next)
-    if (node.url.origin !== next.url.origin || node.apiKey !== next.apiKey) {
-      // Asked again by the probe below, from wherever the node now is.
-      node.healthy = false
-      node.quota = null
+    // A probe of an old address or credential must never enable routing to its replacement.
+    const node = existing && existing.url.href === next.url.href && existing.apiKey === next.apiKey
+      ? existing
+      : tracked(next)
+    const updated = [...nodes]
+    if (existing) {
+      updated[updated.indexOf(existing)] = node
+    } else {
+      updated.push(node)
     }
-    node.url = next.url
-    node.apiKey = next.apiKey
-    if (!existing) {
-      nodes.push(node)
-    }
-    saveNodes(config.nodesFile, nodes)
+    saveNodes(config.nodesFile, updated)
+    nodes.splice(0, nodes.length, ...updated)
     console.log(`node ${name} ${existing ? 'changed' : 'added'} from the dashboard: ${next.url.origin}`)
     void probe(node)
     return node
@@ -435,6 +466,7 @@ function startRouter(config: RouterConfig): void {
     try {
       reply = await fetch(new URL('/config', node.url), {
         method: 'PUT',
+        redirect: 'error',
         headers: { 'content-type': 'application/json', 'x-api-key': node.apiKey },
         body: JSON.stringify({ max_concurrency: value }),
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
@@ -500,6 +532,9 @@ function startRouter(config: RouterConfig): void {
         throw invalid(`"api_key" must be at least ${MIN_KEY_LENGTH} characters`)
       }
       next.apiKey = input.api_key.trim()
+      if (config.clientKeys.has(clientKeyDigest(next.apiKey))) {
+        throw invalid('the router administration key must differ from every client key')
+      }
     }
     // Saved before it applies: a key that could not be kept must not lock the next start out.
     saveOverrides(config.overridesFile, next)
@@ -547,6 +582,15 @@ function startRouter(config: RouterConfig): void {
       if (req.method === 'GET' && (path === '/' || path === '/dashboard')) {
         res.writeHead(200, DASHBOARD_HEADERS)
         res.end(DASHBOARD)
+        return
+      }
+      if (req.method === 'POST' && path === '/v1/messages' && namedClients) {
+        const id = clientOwner(req, config.clientKeys)
+        const key = presentedKey(req)
+        if (id === undefined || key === undefined) {
+          throw new HttpError(401, 'authentication_error', 'invalid client key')
+        }
+        await handleMessages(req, res, { id, key })
         return
       }
       if (!presentsKey(req, config.apiKey)) {

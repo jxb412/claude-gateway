@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { writeFileAtomic } from './atomic-file.ts'
+import { clientKeyDigest, configuredClientKeys } from './client-access.ts'
 import { positiveInt } from './gateway-config.ts'
 
 export const MIN_KEY_LENGTH = 24
@@ -17,6 +18,7 @@ export type RouterOverrides = {
 
 export type RouterConfig = {
   apiKey: string
+  clientKeys: ReadonlyMap<string, string>
   host: string
   port: number
   nodes: RouterNode[]
@@ -31,7 +33,7 @@ export type RouterConfig = {
   overridesFile: string
 }
 
-export function parseNode(entry: unknown, where: string): RouterNode {
+export function parseNode(entry: unknown, where: string, clientKeys: ReadonlyMap<string, string>): RouterNode {
   const { name, url, apiKey } = (entry ?? {}) as Record<string, unknown>
   if (typeof name !== 'string' || typeof url !== 'string' || typeof apiKey !== 'string') {
     throw new Error(`${where} needs string "name", "url" and "apiKey"`)
@@ -41,6 +43,9 @@ export function parseNode(entry: unknown, where: string): RouterNode {
   }
   if (apiKey.length === 0) {
     throw new Error(`${where}: "apiKey" is empty`)
+  }
+  if (clientKeys.has(clientKeyDigest(apiKey))) {
+    throw new Error(`${where}: node administration keys must differ from every client key`)
   }
   let parsed: URL
   try {
@@ -54,7 +59,7 @@ export function parseNode(entry: unknown, where: string): RouterNode {
   return { name, url: parsed, apiKey }
 }
 
-function loadNodes(file: string): RouterNode[] {
+function loadNodes(file: string, clientKeys: ReadonlyMap<string, string>): RouterNode[] {
   let parsed: unknown
   try {
     parsed = JSON.parse(readFileSync(file, 'utf8'))
@@ -66,7 +71,7 @@ function loadNodes(file: string): RouterNode[] {
   }
   const names = new Set<string>()
   return parsed.map((entry, index) => {
-    const node = parseNode(entry, `${file}: node ${index}`)
+    const node = parseNode(entry, `${file}: node ${index}`, clientKeys)
     // The name is what conversations are pinned to, so it has to stay unique and stable.
     if (names.has(node.name)) {
       throw new Error(`${file}: node name "${node.name}" is used twice`)
@@ -118,11 +123,13 @@ export function loadRouterConfig(env: NodeJS.ProcessEnv = process.env): RouterCo
     throw new Error(`ROUTER_API_KEY is required and must be at least ${MIN_KEY_LENGTH} characters`)
   }
   const nodesFile = resolve(env.ROUTER_NODES_FILE?.trim() || 'nodes.json')
+  const clientKeys = configuredClientKeys(env, 'ROUTER', apiKey)
   return {
     apiKey,
+    clientKeys,
     host: env.ROUTER_HOST?.trim() || '127.0.0.1',
     port: positiveInt('ROUTER_PORT', env.ROUTER_PORT, 8080),
-    nodes: loadNodes(nodesFile),
+    nodes: loadNodes(nodesFile, clientKeys),
     nodesFile,
     stateDir,
     healthIntervalMs:

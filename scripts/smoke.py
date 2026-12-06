@@ -59,6 +59,7 @@ def node(name, port, **env):
     key = secrets.token_hex(24)
     proc = Proc(name, "src/server.ts", port, {
         "GATEWAY_API_KEY": key, "GATEWAY_PORT": str(port), "GATEWAY_CWD": WORK,
+        "GATEWAY_SINGLE_USER": "true", "GATEWAY_CLIENT_KEYS_FILE": "",
         "GATEWAY_STATE_DIR": os.path.join(TMP, f"state-{name}"), **env})
     proc.key = key
     return proc
@@ -184,7 +185,7 @@ def _(c):
 @case("node healthz reports its load")
 def _(c):
     status = health(c.full)
-    assert status == {"status": "ok", "running": 0, "max_concurrency": 2}, status
+    assert status == {"status": "ok", "running": 0, "max_concurrency": 3}, status
 
 
 @case("node reports its Claude plan quota, behind the key")
@@ -677,6 +678,7 @@ class Cluster:
         key = secrets.token_hex(24)
         self.router = Proc("router", "src/router.ts", 18800, {
             "ROUTER_API_KEY": key, "ROUTER_PORT": "18800", "ROUTER_NODES_FILE": nodes_file,
+            "ROUTER_SINGLE_USER": "true", "ROUTER_CLIENT_KEYS_FILE": "",
             "ROUTER_STATE_DIR": os.path.join(TMP, "state-router"), "ROUTER_HEALTH_INTERVAL_MS": "500"})
         self.router.key = key
         for proc in (self.full, self.readonly, self.single, self.hasty, self.boxed, self.a, self.b, self.router):

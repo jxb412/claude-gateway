@@ -1,24 +1,33 @@
-import { realpathSync } from 'node:fs'
+import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk'
 
 // Where the file tools name the file or folder they act on.
 const PATH_FIELDS = ['file_path', 'notebook_path', 'path'] as const
 
-/** The path with its symlinks followed; a path not there yet is placed by its nearest real parent. */
-function real(path: string): string {
+/** Place new files below their nearest existing directory; all existing entries must resolve. */
+function real(path: string): string | null {
   try {
-    return realpathSync(path)
+    let existing = path
+    while (!lstatSync(existing, { throwIfNoEntry: false })) {
+      const parent = dirname(existing)
+      if (parent === existing) return null
+      existing = parent
+    }
+    const canonical = realpathSync(existing)
+    if (existing !== path && !statSync(canonical).isDirectory()) return null
+    return resolve(canonical, relative(existing, path))
   } catch {
-    const parent = dirname(path)
-    return parent === path ? path : resolve(real(parent), relative(parent, path))
+    return null
   }
 }
 
 function inside(root: string, path: string): boolean {
-  const offset = relative(root, real(path))
-  return offset === '' || (!offset.startsWith('..') && !isAbsolute(offset))
+  const target = real(path)
+  if (target === null) return false
+  const offset = relative(root, target)
+  return offset !== '..' && !offset.startsWith('..' + sep) && !isAbsolute(offset)
 }
 
 function expanded(cwd: string, path: string): string {
@@ -30,7 +39,13 @@ export function pathOutside(cwd: string, toolName: string, toolInput: unknown): 
   if (typeof toolInput !== 'object' || toolInput === null) {
     return null
   }
-  const root = real(cwd)
+  let root: string
+  try {
+    root = realpathSync(cwd)
+    if (!statSync(root).isDirectory()) return cwd
+  } catch {
+    return cwd
+  }
   const input = toolInput as Record<string, unknown>
   for (const field of PATH_FIELDS) {
     const value = input[field]
@@ -42,8 +57,10 @@ export function pathOutside(cwd: string, toolName: string, toolInput: unknown): 
   const glob = toolName === 'Glob' ? input.pattern : toolName === 'Grep' ? input.glob : undefined
   if (typeof glob === 'string') {
     const fixed = glob.split(/[*?[{]/, 1)[0]!
-    const rooted = isAbsolute(fixed) || fixed.startsWith('~')
-    if (glob.split(/[\\/]/).includes('..') || (rooted && !inside(root, expanded(cwd, fixed)))) {
+    // A wildcard may start partway through a name; only its preceding directories are fixed.
+    const prefix = fixed === glob || /[\\/]$/.test(fixed) ? fixed : dirname(fixed)
+    const searchRoot = typeof input.path === 'string' ? expanded(cwd, input.path) : cwd
+    if (glob.split(/[\\/]/).includes('..') || !inside(root, expanded(searchRoot, prefix))) {
       return glob
     }
   }

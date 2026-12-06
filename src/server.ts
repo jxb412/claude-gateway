@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { AgentRunError, runAgent, type AgentRunResult, type AgentUsage } from './agent-run.ts'
 import {
   answerFailure,
@@ -11,6 +12,7 @@ import {
   sendJson
 } from './anthropic-http.ts'
 import { quotaReader } from './claude-quota.ts'
+import { clientOwner, workspaceForClient } from './client-access.ts'
 import { ConversationIndex, flushOnExit } from './conversation-index.ts'
 import {
   loadGatewayConfig,
@@ -18,7 +20,7 @@ import {
   saveMaxConcurrency,
   type GatewayConfig
 } from './gateway-config.ts'
-import { conversationKey, promptWithHistory, type MessagesRequest } from './messages-request.ts'
+import { answeredKey, historyKey, promptWithHistory, type MessagesRequest } from './messages-request.ts'
 
 const PING_INTERVAL_MS = 15_000
 
@@ -42,20 +44,22 @@ const NO_USAGE: AgentUsage = {
   cache_read_input_tokens: 0
 }
 
-function startGateway(config: GatewayConfig): void {
+export function startGateway(config: GatewayConfig, managedInstance?: string) {
   const sessions = new ConversationIndex({ file: join(config.stateDir, 'sessions.json') })
-  flushOnExit(sessions)
+  if (!managedInstance) flushOnExit(sessions)
   const quota = quotaReader(config.cwd)
   let running = 0
 
   /** Resumes the conversation's own session when this gateway has it, else replays its history. */
   async function answer(
     request: MessagesRequest,
+    owner: string,
+    runConfig: GatewayConfig,
     signal: AbortSignal,
     onText: (text: string) => void
   ): Promise<AgentRunResult> {
-    const historyKey = request.history.length > 0 ? conversationKey(request.history) : null
-    const resume = historyKey ? sessions.get(historyKey) : undefined
+    const priorKey = historyKey(request, owner)
+    let resume = priorKey ? sessions.get(priorKey) : undefined
     const base = {
       attachments: request.attachments,
       system: request.system,
@@ -70,7 +74,7 @@ function startGateway(config: GatewayConfig): void {
     let result: AgentRunResult
     try {
       result = await runAgent(
-        config,
+        runConfig,
         resume
           ? { ...base, prompt: request.prompt, resume }
           : { ...base, prompt: promptWithHistory(request.history, request.prompt) },
@@ -81,35 +85,31 @@ function startGateway(config: GatewayConfig): void {
       if (!resume || emitted || signal.aborted) {
         throw error
       }
-      sessions.delete(historyKey!)
+      sessions.delete(priorKey!)
+      resume = undefined
       result = await runAgent(
-        config,
+        runConfig,
         { ...base, prompt: promptWithHistory(request.history, request.prompt) },
         forward
       )
     }
     console.log(
-      `session ${result.sessionId ?? '-'} ${resume === result.sessionId ? 'resumed' : 'started'}, ` +
+      `session ${result.sessionId ?? '-'} ${resume ? 'resumed' : 'started'}, ` +
         `${result.usage.output_tokens} output tokens, tools: ${result.toolsUsed.join(',') || '-'}`
     )
     if (result.sessionId) {
-      sessions.set(
-        conversationKey([
-          ...request.history,
-          { role: 'user', text: request.prompt },
-          { role: 'assistant', text: result.text }
-        ]),
-        result.sessionId
-      )
+      sessions.set(answeredKey(request, owner, result.text), result.sessionId)
     }
     return result
   }
 
-  async function handleMessages(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handleMessages(req: IncomingMessage, res: ServerResponse, clientId?: string): Promise<void> {
     const { request } = await readMessagesRequest(req)
     if (running >= config.maxConcurrency) {
       throw new HttpError(429, 'rate_limit_error', 'the gateway is at its concurrency limit')
     }
+    const owner = clientId === undefined ? 'single' : `client:${clientId}`
+    const runConfig = clientId === undefined ? config : { ...config, cwd: workspaceForClient(config.cwd, owner) }
 
     const abort = new AbortController()
     const timeout = setTimeout(() => abort.abort(), config.timeoutMs)
@@ -124,7 +124,7 @@ function startGateway(config: GatewayConfig): void {
     running += 1
     try {
       if (!request.stream) {
-        const result = await answer(request, abort.signal, () => {})
+        const result = await answer(request, owner, runConfig, abort.signal, () => {})
         sendJson(
           res,
           200,
@@ -159,7 +159,7 @@ function startGateway(config: GatewayConfig): void {
         }
       }
       try {
-        const result = await answer(request, abort.signal, (text) => {
+        const result = await answer(request, owner, runConfig, abort.signal, (text) => {
           if (!blockOpen) {
             send('content_block_start', {
               type: 'content_block_start',
@@ -199,22 +199,37 @@ function startGateway(config: GatewayConfig): void {
   const server = createServer((req, res) => {
     void (async () => {
       const path = new URL(req.url ?? '/', 'http://gateway').pathname
+      const admin = presentsKey(req, config.apiKey)
       if (req.method === 'GET' && path === '/healthz') {
+        if (managedInstance) {
+          res.setHeader('x-gateway-instance', managedInstance)
+          res.setHeader('cache-control', 'no-store')
+        }
         // The router reads the load from here to pick the least busy node.
         sendJson(
           res,
           200,
-          JSON.stringify({ status: 'ok', running, max_concurrency: config.maxConcurrency })
+          JSON.stringify({
+            status: 'ok', running, max_concurrency: config.maxConcurrency,
+            ...(admin && config.clientKeys.size ? { client_isolation: true } : {})
+          })
         )
         return
       }
-      if (!presentsKey(req, config.apiKey)) {
-        throw new HttpError(401, 'authentication_error', 'invalid x-api-key')
-      }
       if (req.method === 'POST' && path === '/v1/messages') {
-        await handleMessages(req, res)
+        const client = clientOwner(req, config.clientKeys)
+        const expected = req.headers['x-gateway-expected-client']
+        if (expected !== undefined && (client === undefined || client !== expected)) {
+          throw new HttpError(401, 'authentication_error', 'client credential does not match node configuration')
+        }
+        const singleUser = !config.clientKeys.size && admin && !req.headers['x-gateway-require-client']
+        if (client === undefined && !singleUser) {
+          throw new HttpError(401, 'authentication_error', 'a valid client API key is required')
+        }
+        await handleMessages(req, res, client)
         return
       }
+      if (!admin) throw new HttpError(401, 'authentication_error', 'invalid admin API key')
       // The one setting a router may change: it cannot widen what the agent is allowed to do.
       if (req.method === 'PUT' && path === '/config') {
         const value = (await readJsonObject(req)).max_concurrency
@@ -247,15 +262,22 @@ function startGateway(config: GatewayConfig): void {
   })
 
   server.listen(config.port, config.host, () => {
+    if (managedInstance) return
     console.log(`claude-gateway listening on http://${config.host}:${config.port}`)
+    console.log(`  public URL: ${config.publicUrl ?? '(set GATEWAY_PUBLIC_URL to display)'}`)
+    if (config.clientKeys.size) console.log('  client key and connection URL: npm run connection -- <client-id>')
     console.log(`  cwd:   ${config.cwd}`)
     console.log(`  tools: ${config.allowedTools.join(', ') || '(none)'}`)
   })
+  if (managedInstance) server.once('close', () => sessions.flush())
+  return server
 }
 
-try {
-  startGateway(loadGatewayConfig())
-} catch (error) {
-  console.error(error instanceof Error ? error.message : error)
-  process.exit(1)
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    startGateway(loadGatewayConfig())
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error)
+    process.exitCode = 1
+  }
 }

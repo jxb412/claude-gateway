@@ -42,10 +42,14 @@ function digest(value: string): Buffer {
   return createHash('sha256').update(value).digest()
 }
 
-export function presentsKey(req: IncomingMessage, key: string): boolean {
+export function presentedKey(req: IncomingMessage): string | undefined {
   const header = req.headers['x-api-key']
   const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1]
-  const presented = (Array.isArray(header) ? header[0] : header) ?? bearer
+  return (Array.isArray(header) ? header[0] : header) ?? bearer
+}
+
+export function presentsKey(req: IncomingMessage, key: string): boolean {
+  const presented = presentedKey(req)
   // Digests are equal length, so the comparison leaks neither the key nor its length.
   return presented !== undefined && timingSafeEqual(digest(presented), digest(key))
 }

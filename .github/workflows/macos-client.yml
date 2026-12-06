@@ -1,0 +1,37 @@
+name: Build macOS client
+on:
+  push:
+    branches: [main, 'build/macos-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and package native client
+        run: bash packaging/macos/build.sh "${{ matrix.arch }}" "$RUNNER_TEMP/gateway-output"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Claude-Gateway-macOS-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/gateway-output/*.pkg
+            ${{ runner.temp }}/gateway-output/*.zip
+            ${{ runner.temp }}/gateway-output/SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error

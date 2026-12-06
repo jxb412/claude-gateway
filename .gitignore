@@ -6,3 +6,4 @@ node_modules
 .gateway-state
 .router-state
 nodes.json
+clients.json

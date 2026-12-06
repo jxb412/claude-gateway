@@ -1,17 +1,20 @@
 import { createHash } from 'node:crypto'
 
 export type ConversationTurn = { role: 'user' | 'assistant'; text: string }
+type ParsedTurn = ConversationTurn & { contentDigest: string }
 
 export type MessagesRequest = {
   model: string | null
   system: string | null
   stream: boolean
   /** Every turn before the last user message. */
-  history: ConversationTurn[]
+  history: ParsedTurn[]
   /** The last user message: what the agent is asked now. */
   prompt: string
   /** Image and document blocks of the last user message, passed to the agent as sent. */
   attachments: Record<string, unknown>[]
+  promptDigest: string
+  systemDigest: string | null
 }
 
 export class InvalidRequestError extends Error {}
@@ -21,6 +24,38 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const ATTACHMENT_TYPES: readonly string[] = ['image', 'document']
+
+function* sortedFields(record: Record<string, unknown>): Generator<unknown> {
+  for (const key of Object.keys(record).sort()) {
+    yield key
+    yield record[key]
+  }
+}
+
+/** Hash JSON values in a stable order, including attachments. Iterate to support deeply nested documents. */
+function contentDigest(content: unknown): string {
+  // SDKs may send a text turn as a string or a single text block.
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content
+  const stack: Iterator<unknown>[] = [[blocks].values()]
+  const hash = createHash('sha256')
+  while (stack.length > 0) {
+    const next = stack[stack.length - 1].next()
+    if (next.done) {
+      stack.pop()
+      hash.update('end\0')
+    } else if (Array.isArray(next.value)) {
+      hash.update('array\0')
+      stack.push(next.value.values())
+    } else if (isRecord(next.value)) {
+      hash.update('object\0')
+      stack.push(sortedFields(next.value))
+    } else {
+      // JSON escapes embedded NUL and unpaired surrogates, keeping the delimiter unambiguous.
+      hash.update(JSON.stringify(next.value)).update('\0')
+    }
+  }
+  return hash.digest('hex')
+}
 
 /**
  * Text of a Messages `content` value. With `attachments`, image and document blocks are collected
@@ -64,13 +99,17 @@ export function parseMessagesRequest(body: unknown): MessagesRequest {
   }
   const messages: unknown[] = body.messages
   const attachments: Record<string, unknown>[] = []
-  const turns: ConversationTurn[] = messages.map((message, index) => {
+  const turns: ParsedTurn[] = messages.map((message, index) => {
     const where = `messages.${index}`
     if (!isRecord(message) || (message.role !== 'user' && message.role !== 'assistant')) {
       throw new InvalidRequestError(`${where}: role must be "user" or "assistant"`)
     }
     const last = index === messages.length - 1
-    return { role: message.role, text: contentText(message.content, where, last ? attachments : null) }
+    return {
+      role: message.role,
+      text: contentText(message.content, where, last ? attachments : null),
+      contentDigest: contentDigest(message.content)
+    }
   })
   const final = turns.at(-1)!
   if (final.role !== 'user') {
@@ -89,23 +128,30 @@ export function parseMessagesRequest(body: unknown): MessagesRequest {
     stream: body.stream === true,
     history: turns.slice(0, -1),
     prompt: final.text,
-    attachments
+    attachments,
+    promptDigest: final.contentDigest,
+    systemDigest: body.system == null ? null : contentDigest(body.system)
   }
 }
 
-/**
- * Identifies a conversation by its text alone. Whitespace is dropped because clients re-send an
- * assistant reply joined or split differently from how it was streamed to them.
- */
-export function conversationKey(turns: readonly ConversationTurn[]): string {
-  const hash = createHash('sha256')
-  for (const turn of turns) {
-    hash.update(turn.role)
-    hash.update('\0')
-    hash.update(turn.text.replace(/\s+/g, ''))
-    hash.update('\0')
+function conversationHash(request: MessagesRequest, owner: string) {
+  const hash = createHash('sha256').update(JSON.stringify([owner, request.systemDigest]))
+  for (const turn of request.history) {
+    hash.update(turn.role).update(turn.contentDigest)
   }
-  return hash.digest('hex')
+  return hash
+}
+
+/** Versioned keys leave old, unscoped session and routing entries unreachable. */
+export function historyKey(request: MessagesRequest, owner: string): string | null {
+  return request.history.length ? 'v2:' + conversationHash(request, owner).digest('hex') : null
+}
+
+export function answeredKey(request: MessagesRequest, owner: string, text: string): string {
+  const hash = conversationHash(request, owner)
+  hash.update('user').update(request.promptDigest)
+  hash.update('assistant').update(contentDigest(text))
+  return 'v2:' + hash.digest('hex')
 }
 
 /** One prompt carrying the earlier turns, for a conversation this gateway holds no session for. */
