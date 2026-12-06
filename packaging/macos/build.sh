@@ -63,10 +63,9 @@ cd "$runtime"
 npm ci --ignore-scripts --omit=dev --include=optional --no-audit --no-fund
 native_cli="node_modules/@anthropic-ai/claude-agent-sdk-darwin-$arch/claude"
 test -x "$native_cli"
-lipo -verify_arch "$cpu" "$native_cli"
-lipo -verify_arch "$cpu" "$runtime/node/bin/node"
-lipo -verify_arch "$cpu" "$app/Contents/MacOS/ClaudeGateway"
-lipo -verify_arch "$cpu" "$resources/gateway-credential"
+for executable in "$native_cli" "$runtime/node/bin/node" "$app/Contents/MacOS/ClaudeGateway" "$resources/gateway-credential"; do
+  lipo "$executable" -verify_arch "$cpu"
+done
 test -x "$resources/launch.command"
 test -f src/mac-launcher.ts
 "$runtime/node/bin/node" --check src/mac-launcher.ts
